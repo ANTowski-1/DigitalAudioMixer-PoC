@@ -1,47 +1,123 @@
 #include <Arduino.h>
-#include <driver/dac_continuous.h>
-#include "rickroll.h"
+#include <AudioTools.h>
+#include <rushE.h> // not included in repo, convert .mdi file using "xxd -i in.mid > out.h"
+#include <TinyInstrumentsAudioTools.h>
+#include "samples/GrandPianoSmall.h"
+#include "MidiFileParser.h"
 
-dac_continuous_handle_t cw1 = NULL;
+#define TI_MAX_VOICES 16
+using namespace audio_tools;
 
-void start() { 
-    dac_continuous_config_t conf1 = {
-        .chan_mask = DAC_CHANNEL_MASK_CH1,
-        .desc_num = 4,
-        .buf_size = 2048,
-        .freq_hz = 16000,
-        .offset = 0,
-        .clk_src = DAC_DIGI_CLK_SRC_APLL,
-        .chan_mode = DAC_CHANNEL_MODE_SIMUL,
-    };
-    ESP_ERROR_CHECK(dac_continuous_new_channels(&conf1, &cw1));
-    ESP_ERROR_CHECK(dac_continuous_enable(cw1));
-    Serial.print("Sin started with freq of: ");
+GeneralMidiBank instruments;
+SampleSynthesizer synth;
+SampleSynthesizerStream in(synth);
+AnalogAudioStream out;
+VolumeOutput volume(out);
+StreamCopy copier(out, in);
+MemoryStream midi_file(Rush_E_mid, Rush_E_mid_len);
+midi::MidiFileParser parser;
+uint8_t buffer[256];
+
+
+bool event_pending =false;
+uint32_t event_due_ms =0;
+midi::midi_midi_event event;
+uint32_t start_ms = 0;
+double song_ms = 0;
+int note_count = 0;
+double us_per_quarter = 500000;
+
+AudioInfo outputCfg(16000, 1, 8);
+
+void setupInstruments() {
+    GeneralMidiBank::SampleSets sets;
+    sets.piano = &GrandPianoSmall();
+    instruments.begin(synth, sets);
 }
 
-// void i2s_init(){
-//     i2s_config_t i2sConfig = {
-//         .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_DAC_BUILT_IN),
-//         .sample_rate = m+sample_generator->SampleRate(),
-//         .bits_per_sample = I2S_BITS_PER_SAMPLE_8BIT,
-//         .channel_format = I2S_CHANNEL_MONO,
-//         .communitation_format = (i2s_comm_format_t)(I2S_COMM_FORMAT_I2S_MSB),
-//         .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-//         .dbm_buf_count = 4,
-//         .dma_buf_len = 64,
-//     };
-//     i2s_driver_install(I2S_NUM_0, &i2sConfig, 4, &m_i2sQueue);
-//     i2s_set_dac_mode(I2S_DAC_CHANNEL_BOTH_EN)
-// }
+void feedParser() {
+    int space = parser.availableForWrite();
+        if (space >= (int)sizeof(buffer) && midi_file.available() > 0) {
+            size_t len = midi_file.readBytes(buffer, sizeof(buffer));
+            parser.write(buffer, len);
+        }
+}
+
+
+void play(const midi::midi_midi_event& e) {
+    switch (e.status) {
+        case midi::MIDI_STATUS_NOTE_ON:
+            synth.noteOn(e.channel, e.param1, e.param2);
+            if (e.param2 > 0) note_count++;
+            break;
+        case midi::MIDI_STATUS_NOTE_OFF:
+            synth.noteOff(e.channel, e.param1);
+            break;
+        case midi::MIDI_STATUS_CC:
+            synth.controlChange(e.channel, e.param1, e.param2);
+            break;
+        case midi::MIDI_STATUS_PGM_CHANGE:
+            synth.programChange(e.channel, e.param1);
+            break;
+        case midi::MIDI_STATUS_PITCH_BEND:
+            synth.pitchBend(e.channel, (e.param2 << 7) | e.param1);
+            break;
+        default:
+            break;
+    }
+}
+
+void processMidiFiles() {
+    feedParser();
+    while (true) {
+        if (!event_pending) {
+            auto& state = parser.parse();
+            if (state.status == midi::MIDI_PARSER_EOB || state.status == midi::MIDI_PARSER_ERROR) {
+                if (midi_file.available() > 0) return;
+                Serial.printf("end of the midi file: %d notes, %u s\n", note_count, (unsigned)(song_ms/1000));
+                synth.allNotesOff();
+                midi_file.begin();
+                parser.begin(false);
+                song_ms = 0;
+                note_count = 0;
+                us_per_quarter = 683333;
+                start_ms = millis() + 2000;
+            }
+            double division = state.header.time_division > 0 ? state.header.time_division : 480;
+            song_ms += state.timeInTicks() * us_per_quarter / division / 1000;
+            if (state.status == midi::MIDI_PARSER_TRACK_META && state.meta.type == midi::MIDI_META_SET_TEMPO)
+                us_per_quarter = state.tempo;
+            if (state.status != midi::MIDI_PARSER_TRACK_MIDI) continue;
+            event = state.midi;
+            event_due_ms = (uint32_t)song_ms;
+            event_pending = true;
+        }
+        if ((int32_t)(millis() - start_ms) < (int32_t)event_due_ms) return;
+        play(event);
+        event_pending = false;
+    }
+}
+
 
 void setup(){
     Serial.begin(115200);
-    start();
+    AudioToolsLogger.begin(Serial, AudioToolsLogLevel::Warning);
+    setupInstruments();
+
+    auto cfg = out.defaultConfig(TX_MODE); // zmienić na 8 bitów!!
+    cfg.copyFrom(outputCfg);
+    cfg.bits_per_sample = 8;
+    out.begin(cfg);
+    in.begin(cfg);
+
+    volume.volume(0.3);
+
+    midi_file.begin();
+    parser.begin(false);
+    start_ms = millis();
 }
 
 void loop() {
-    uint32_t t0 = millis();
-    ESP_ERROR_CHECK(dac_continuous_write(cw1, (uint8_t *)audioSamples, AUDIO_LEN, NULL, -1));
-    Serial.printf("Played in %lu ms\n", millis() - t0);
-    delay(52000);
+    processMidiFiles();
+    copier.copy();
 }
